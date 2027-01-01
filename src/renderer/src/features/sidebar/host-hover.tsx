@@ -55,8 +55,9 @@ import { ProjectReposCard } from './project-repos-card'
 
 const REST_MS = 500
 const CLOSE_MS = 150
-const ROWS =
-  '.kettu-bot-row[data-bot-id], .kettu-bot-fold__av[data-bot-id], [data-project-row], .kettu-pg-head-row, [data-sidebar-row][data-session-id], [data-task-id]'
+const CARD_ROWS =
+  '.kettu-bot-row[data-bot-id], .kettu-bot-fold__av[data-bot-id], [data-project-row]'
+const ROWS = `${CARD_ROWS}, .kettu-pg-head-row, [data-sidebar-row][data-session-id], [data-task-id]`
 
 type HoverKind = 'bot' | 'project' | 'group' | 'session' | 'task'
 
@@ -109,11 +110,11 @@ function resolveRow(row: Element): Hovered | null {
 
 // A menu, a drag or a rename in the sidebar owns the pointer; the hover layer keeps out of it.
 function blocked(): boolean {
-  if (
-    document.querySelector(
-      '.kettu-side-sortable[data-dragging], [data-dnd-dragging], .ui-as-side input:focus',
-    )
-  ) {
+  const active = document.activeElement
+  if (active instanceof Element && active.matches('input:focus') && active.closest('.ui-as-side')) {
+    return true
+  }
+  if (document.querySelector('.kettu-side-sortable[data-dragging], [data-dnd-dragging]')) {
     return true
   }
   // Some menus stay mounted while closed (the composer's), so only a shown one counts.
@@ -201,6 +202,7 @@ export function HostHover({
   const ref = useRef<HTMLDivElement>(null)
   const [hovered, setHovered] = useState<Hovered | null>(null)
   const [rested, setRested] = useState(false)
+  const live = useRef({ row: null as Element | null, rested: false, shown: false, marked: false })
   const restTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const multiHost = (hosts?.length ?? 0) > 1
@@ -215,25 +217,34 @@ export function HostHover({
     cancelClose()
     if (restTimer.current) clearTimeout(restTimer.current)
     restTimer.current = null
+    const s = live.current
+    const wasActive = s.shown || s.rested
+    s.row = null
+    s.rested = s.shown = false
+    if (!wasActive) return
     setHovered(null)
     setRested(false)
   }, [cancelClose])
   const scheduleClose = useCallback(() => {
+    if (!live.current.shown && !live.current.rested) return clear()
     cancelClose()
     closeTimer.current = setTimeout(clear, CLOSE_MS)
   }, [cancelClose, clear])
 
   const hoveredInPins = Boolean(hovered && multiHost && hovered.row.closest('[data-pins]'))
 
-  useEffect(() => clear, [clear])
+  useEffect(() => clear, [clear, flat, multiHost])
   useEffect(() => {
     const container = ref.current
     if (!container) return
     if (flat && hovered) {
+      live.current.marked = true
       markRail(container, hostGroup(hovered.hostId))
     } else if (hoveredInPins && hovered) {
+      live.current.marked = true
       markRail(container, hostGroup(hovered.hostId), hovered.row.closest('[data-pins]'))
-    } else {
+    } else if (live.current.marked) {
+      live.current.marked = false
       markRail(container, null)
     }
   })
@@ -243,22 +254,57 @@ export function HostHover({
     const row = (event.target as Element).closest(ROWS)
     if (!row || !ref.current?.contains(row)) return
     cancelClose()
-    if (blocked()) {
-      if (hovered) clear()
+    const s = live.current
+    const isCard = row.matches(CARD_ROWS)
+    const needsUi =
+      flat || (multiHost && row.closest('[data-pins]') !== null) || (s.rested && isCard)
+    if (!needsUi && !isCard) {
+      if (restTimer.current) clearTimeout(restTimer.current)
+      restTimer.current = null
+      if (s.rested && blocked()) return clear()
+      if (s.shown) {
+        s.shown = false
+        setHovered(null)
+      }
+      s.row = row
       return
     }
-    if (hovered?.row === row) return
-    const next = resolveRow(row)
-    if (!next) return
-    setHovered(next)
-    // Moving between rows keeps an open card open: it follows the pointer at once.
-    if (!rested) {
-      if (restTimer.current) clearTimeout(restTimer.current)
-      restTimer.current = setTimeout(() => {
-        restTimer.current = null
-        if (!blocked()) setRested(true)
-      }, REST_MS)
+    if (blocked()) return clear()
+    if (needsUi) {
+      if (s.row === row && s.shown) return
+      const next = resolveRow(row)
+      if (!next) return
+      s.row = row
+      s.shown = true
+      setHovered(next)
+      if (s.rested) return setRested(true)
+    } else {
+      if (s.row === row) return
+      if (s.shown) clear()
+      s.row = row
     }
+    if (restTimer.current) clearTimeout(restTimer.current)
+    restTimer.current = setTimeout(() => {
+      restTimer.current = null
+      if (s.row !== row) return
+      const detached = !row.isConnected || !ref.current?.contains(row)
+      if (detached || blocked()) {
+        if (needsUi && detached) clear()
+        else if (!needsUi) s.row = null
+        return
+      }
+      const next = needsUi ? null : resolveRow(row)
+      if (!needsUi && !next) {
+        s.row = null
+        return
+      }
+      s.rested = true
+      if (next) {
+        s.shown = true
+        setHovered(next)
+      }
+      setRested(true)
+    }, REST_MS)
   }
 
   const onPointerDown = () => clear()

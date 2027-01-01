@@ -291,4 +291,222 @@ describe('HostHover', () => {
       vi.useRealTimers()
     }
   })
+
+  it('does not arm a hover dwell timer when an isolated rename, menu, drag, or drop-animation blocker dismisses before expiry', () => {
+    const repository = { git: true, missing: false, source: 'discovered' }
+    const makeProject = (path: string) => ({
+      path,
+      name: path,
+      archivedAt: null,
+      repositories: [`${path}/a`, `${path}/b`].map((p) => ({ ...repository, path: p, name: p })),
+    })
+    useProjectsStore.setState({
+      projects: [
+        makeProject('/rename'),
+        makeProject('/menu'),
+        makeProject('/drag'),
+        makeProject('/drop'),
+      ] as never,
+    })
+
+    const runIsolated = (
+      path: string,
+      setup: (host: HTMLElement) => { dismiss: () => void; buttons?: number },
+    ) => {
+      useGitStore.setState({ repositoriesLoading: {} })
+      vi.useFakeTimers()
+      const view = render(
+        <div className="ui-as-side">
+          <div data-blocker-host="" />
+          <HostHover>
+            <div data-row-host="host:this-computer">
+              <div data-project-row={path}>row-{path}</div>
+            </div>
+          </HostHover>
+        </div>,
+      )
+      try {
+        const blockerHost = view.container.querySelector<HTMLElement>('[data-blocker-host]')!
+        const { dismiss, buttons = 0 } = setup(blockerHost)
+        fireEvent.pointerOver(view.getByText(`row-${path}`), { buttons })
+        act(() => vi.advanceTimersByTime(450))
+        dismiss()
+        // No blocker remains in the document during the rest of the dwell window.
+        act(() => vi.advanceTimersByTime(150))
+        expect(useGitStore.getState().repositoriesLoading[path]).toBeUndefined()
+      } finally {
+        view.unmount()
+        vi.useRealTimers()
+      }
+    }
+
+    // 1. Focused sidebar inline-rename input, blurred at 450 ms.
+    runIsolated('/rename', (host) => {
+      const input = document.createElement('input')
+      host.append(input)
+      input.focus()
+      return { dismiss: () => input.remove() }
+    })
+
+    // 2. Unfocused visible [role="menu"] removed at 450 ms with buttons === 0.
+    runIsolated('/menu', (host) => {
+      const menu = document.createElement('div')
+      menu.setAttribute('role', 'menu')
+      host.append(menu)
+      return { dismiss: () => menu.remove() }
+    })
+
+    // 3. Mouse drag (buttons === 1) with [data-dnd-dragging], ended at 450 ms.
+    runIsolated('/drag', (host) => {
+      const flag = document.createElement('div')
+      flag.setAttribute('data-dnd-dragging', '')
+      host.append(flag)
+      return { buttons: 1, dismiss: () => flag.remove() }
+    })
+
+    // 4. Zero-button sortable drop animation (unfocused .kettu-side-sortable[data-dragging]).
+    runIsolated('/drop', (host) => {
+      const lifted = document.createElement('div')
+      lifted.className = 'kettu-side-sortable'
+      lifted.setAttribute('data-dragging', '')
+      host.append(lifted)
+      return { buttons: 0, dismiss: () => lifted.removeAttribute('data-dragging') }
+    })
+  })
+
+  it('does not let a blocked session dwell cause an immediate card open on a subsequent project row, while preserving rested card follow', () => {
+    const repository = { git: true, missing: false, source: 'discovered' }
+    const makeProject = (path: string) => ({
+      path,
+      name: path,
+      archivedAt: null,
+      repositories: [`${path}/a`, `${path}/b`].map((p) => ({ ...repository, path: p, name: p })),
+    })
+    useProjectsStore.setState({ projects: [makeProject('/pA'), makeProject('/pB')] as never })
+    useGitStore.setState({ repositoriesLoading: {} })
+    vi.useFakeTimers()
+    const view = render(
+      <div className="ui-as-side">
+        <div className="kettu-side-sortable" data-dragging="" id="drop-lifted" />
+        <HostHover>
+          <div data-row-host="host:this-computer">
+            <div data-sidebar-row="" data-session-id="s1">
+              session-1
+            </div>
+            <div data-project-row="/pA">project-A</div>
+            <div data-project-row="/pB">project-B</div>
+          </div>
+        </HostHover>
+      </div>,
+    )
+    try {
+      // Blocked session arrival -> drop animation ends at 450 ms -> advance past 500 ms -> enter /pA.
+      fireEvent.pointerOver(view.getByText('session-1'), { buttons: 0 })
+      act(() => vi.advanceTimersByTime(450))
+      document.getElementById('drop-lifted')?.removeAttribute('data-dragging')
+      act(() => vi.advanceTimersByTime(150))
+
+      fireEvent.pointerOver(view.getByText('project-A'), { buttons: 0 })
+      expect(useGitStore.getState().repositoriesLoading['/pA']).toBeUndefined()
+
+      // Dwelling a full 500 ms on /pA opens its card and establishes rested state.
+      act(() => vi.advanceTimersByTime(500))
+      expect(useGitStore.getState().repositoriesLoading['/pA']).toBe(true)
+
+      // Crossing an unblocked session row preserves rested state so /pB opens immediately.
+      fireEvent.pointerOver(view.getByText('session-1'), { buttons: 0 })
+      fireEvent.pointerOver(view.getByText('project-B'), { buttons: 0 })
+      expect(useGitStore.getState().repositoriesLoading['/pB']).toBe(true)
+    } finally {
+      view.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears a pinned host rail and tag immediately when moving to an unpinned project before REST_MS', () => {
+    setHosts({ [HOST_A]: 'online' })
+    const pinnedRow = session('s-pin', '/pA', { pinnedAt: 1, archivedAt: null })
+    useSessionsStore.setState({ byId: { 's-pin': pinnedRow } })
+    const repository = { git: true, missing: false, source: 'discovered' }
+    useProjectsStore.setState({
+      projects: [
+        {
+          path: '/pUnpinned',
+          name: 'pUnpinned',
+          archivedAt: null,
+          repositories: ['/pUnpinned/a', '/pUnpinned/b'].map((p) => ({
+            ...repository,
+            path: p,
+            name: p,
+          })),
+        } as never,
+      ],
+    })
+    useGitStore.setState({ repositoriesLoading: {} })
+    vi.useFakeTimers()
+    const view = render(
+      <HostHover hosts={[null, HOST_A]}>
+        <div data-pins="">
+          <div data-row-host="host:this-computer">
+            <div data-sidebar-row="" data-session-id="s-pin">
+              pinned-session
+            </div>
+          </div>
+        </div>
+        <div data-row-host={`host:${HOST_A}`}>
+          <div data-project-row="/pUnpinned">unpinned-project</div>
+        </div>
+      </HostHover>,
+    )
+    try {
+      fireEvent.pointerOver(view.getByText('pinned-session'), { buttons: 0 })
+      expect(view.container.querySelectorAll('[data-same-host]').length).toBeGreaterThan(0)
+
+      act(() => vi.advanceTimersByTime(100))
+      fireEvent.pointerOver(view.getByText('unpinned-project'), { buttons: 0 })
+      expect(view.container.querySelectorAll('[data-same-host]')).toHaveLength(0)
+
+      act(() => vi.advanceTimersByTime(500))
+      expect(useGitStore.getState().repositoriesLoading['/pUnpinned']).toBe(true)
+    } finally {
+      view.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('skips document querySelector scans during inactive single-host session sweeps', () => {
+    const qsSpy = vi.spyOn(document, 'querySelector')
+    const qsaSpy = vi.spyOn(document, 'querySelectorAll')
+    vi.useFakeTimers()
+    try {
+      const { getByText } = render(
+        <HostHover>
+          <div data-row-host="host:this-computer">
+            <div data-sidebar-row="" data-session-id="s1">
+              s1
+            </div>
+            <div data-sidebar-row="" data-session-id="s2">
+              s2
+            </div>
+            <div data-task-id="t1">t1</div>
+            <div className="kettu-pg-head-row">g1</div>
+          </div>
+        </HostHover>,
+      )
+      qsSpy.mockClear()
+      qsaSpy.mockClear()
+      fireEvent.pointerOver(getByText('s1'))
+      fireEvent.pointerOver(getByText('s2'))
+      fireEvent.pointerOver(getByText('t1'))
+      fireEvent.pointerOver(getByText('g1'))
+      fireEvent.pointerLeave(getByText('g1').closest('div[data-row-host]')!.parentElement!)
+      act(() => vi.advanceTimersByTime(600))
+      expect(qsSpy).not.toHaveBeenCalled()
+      expect(qsaSpy).not.toHaveBeenCalled()
+    } finally {
+      qsSpy.mockRestore()
+      qsaSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 })
