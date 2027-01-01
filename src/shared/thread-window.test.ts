@@ -6,6 +6,7 @@ import {
   computeIdleWindow,
   estimateVisibleIndexRange,
   expandWindowForScroll,
+  restingWindowConfig,
   WEB_WINDOW_CONFIG,
   windowConfigForPanes,
 } from './thread-window'
@@ -311,5 +312,118 @@ describe('computeIdleWindow', () => {
       start: 42 - DESKTOP_WINDOW_CONFIG.overscanItems,
       end: 47 + DESKTOP_WINDOW_CONFIG.overscanItems,
     })
+  })
+
+  it('tightens overscan for hidden resting threads without altering threshold or pinned tail', () => {
+    for (const base of [
+      DESKTOP_WINDOW_CONFIG,
+      DESKTOP_SPLIT_WINDOW_CONFIG,
+      DESKTOP_GRID_WINDOW_CONFIG,
+      WEB_WINDOW_CONFIG,
+    ]) {
+      const resting = restingWindowConfig(base)
+      expect(resting.windowThreshold).toBe(base.windowThreshold)
+      expect(resting.pinTail).toBe(base.pinTail)
+      expect(resting.overscanItems).toBe(3)
+      expect(resting.hysteresis).toBe(2)
+    }
+
+    // Never widens an already-tighter custom overscan.
+    expect(restingWindowConfig({ ...DESKTOP_WINDOW_CONFIG, overscanItems: 1 }).overscanItems).toBe(
+      1,
+    )
+
+    const restingDesktop = restingWindowConfig(DESKTOP_WINDOW_CONFIG)
+    // Below desktop threshold: still a no-op while hidden.
+    expect(computeIdleWindow(null, { start: 30, end: 37 }, 0, 38, restingDesktop)).toBeNull()
+
+    // Shrinks an already-settled desktop window (overscan 18) down to overscan 3 while hidden.
+    const activeMid = { start: 2, end: 43 }
+    const restingMid = computeIdleWindow(activeMid, { start: 20, end: 25 }, 0, 52, restingDesktop)
+    expect(restingMid).toEqual({
+      start: 17,
+      end: 28,
+    })
+
+    // A second identical resting pass stays a no-op under hysteresis.
+    expect(computeIdleWindow(restingMid, { start: 20, end: 25 }, 0, 52, restingDesktop)).toBeNull()
+
+    // Bottom-anchored hidden thread computes 43..51; with pinTail: 10 (42..51), indices 0..41 evict.
+    expect(computeIdleWindow(null, { start: 46, end: 51 }, 0, 52, restingDesktop)).toEqual({
+      start: 43,
+      end: 51,
+    })
+
+    // Preserves active overscan when a user-interacted item sits in the trimmed band (distances
+    // 4..18 from visible) or is retained in `current` via active hysteresis (including items near
+    // the pinned-tail edge that would unpin after a background append), while still tightening
+    // when touched items are within resting overscan, solely in the pinned tail outside active
+    // range, far off-screen, or absent from `keyToIndex`.
+    const keys = new Map(Array.from({ length: 52 }, (_, i) => [`m:${i}`, i]))
+    const visible = { start: 20, end: 25 }
+    // Boundary distances: 3 (m:17) stays inside resting; 4 (m:16) and 18 (m:2) trigger protection;
+    // 19 (m:1) lies beyond active overscan.
+    expect(
+      restingWindowConfig(DESKTOP_WINDOW_CONFIG, visible, keys, new Set(['m:17'])).overscanItems,
+    ).toBe(3)
+    expect(restingWindowConfig(DESKTOP_WINDOW_CONFIG, visible, keys, new Set(['m:16']))).toBe(
+      DESKTOP_WINDOW_CONFIG,
+    )
+    expect(restingWindowConfig(DESKTOP_WINDOW_CONFIG, visible, keys, new Set(['m:2']))).toBe(
+      DESKTOP_WINDOW_CONFIG,
+    )
+    expect(
+      restingWindowConfig(DESKTOP_WINDOW_CONFIG, visible, keys, new Set(['m:1'])).overscanItems,
+    ).toBe(3)
+    // Evolving tail boundary (52 -> 53 items): m:42 belongs to active range 2..43 even though it
+    // starts tail-pinned at 52 items (42..51), so it stays protected before a 53rd append shifts
+    // the pinned tail to 43..52. By contrast, m:45 is protected solely by the tail (> 43) and
+    // does not inhibit tightening.
+    expect(
+      restingWindowConfig(DESKTOP_WINDOW_CONFIG, visible, keys, new Set(['m:42']), activeMid),
+    ).toBe(DESKTOP_WINDOW_CONFIG)
+    expect(
+      restingWindowConfig(DESKTOP_WINDOW_CONFIG, visible, keys, new Set(['m:45']), activeMid)
+        .overscanItems,
+    ).toBe(3)
+    const keys53 = new Map(Array.from({ length: 53 }, (_, i) => [`m:${i}`, i]))
+    const cfg53 = restingWindowConfig(
+      DESKTOP_WINDOW_CONFIG,
+      visible,
+      keys53,
+      new Set(['m:42']),
+      activeMid,
+    )
+    expect(cfg53).toBe(DESKTOP_WINDOW_CONFIG)
+    expect(computeIdleWindow(activeMid, visible, 0, 53, cfg53)).toBeNull()
+    expect(
+      restingWindowConfig(DESKTOP_WINDOW_CONFIG, visible, keys, new Set(['m:missing']))
+        .overscanItems,
+    ).toBe(3)
+
+    // Active hysteresis regression: current 2..43 with visible 21..26 retains index 2 on dev
+    // (|2 - 3| = 1 < hysteresis 6) even though 2 < 21 - 18. Resting must protect m:2.
+    const keys80 = new Map(Array.from({ length: 80 }, (_, i) => [`m:${i}`, i]))
+    const activeHysteresis = { start: 2, end: 43 }
+    const scrolledOne = { start: 21, end: 26 }
+    expect(
+      restingWindowConfig(
+        DESKTOP_WINDOW_CONFIG,
+        scrolledOne,
+        keys80,
+        new Set(['m:2']),
+        activeHysteresis,
+      ),
+    ).toBe(DESKTOP_WINDOW_CONFIG)
+    // Once index 1 is outside both current (2..43) and active overscan (3..44), resting tightens.
+    expect(
+      restingWindowConfig(
+        DESKTOP_WINDOW_CONFIG,
+        scrolledOne,
+        keys80,
+        new Set(['m:1']),
+        activeHysteresis,
+      ).overscanItems,
+    ).toBe(3)
   })
 })

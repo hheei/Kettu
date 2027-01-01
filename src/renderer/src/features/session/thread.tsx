@@ -5,6 +5,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -116,9 +117,15 @@ import {
   computeIdleWindow,
   computeInitialShownFrom,
   expandWindowForScroll,
+  findRenderedItem,
   findVisibleIndexRange,
+  threadWindowReducer,
+  useRestingIdle,
+  widthBucketOf,
   windowConfigForPanes,
   type IndexRange,
+  type RestingElements,
+  type RevealRecovery,
 } from './thread-window'
 
 const ReplyToSelection = lazySoon(() =>
@@ -131,27 +138,7 @@ const MAX_INITIAL_ITEMS = 32
 // Few, since they mount in one frame; more follow in the next ones while the top is still near.
 const MORE_ITEMS = 4
 const URGENT_VIEWPORT_BUFFER = 4
-const WIDTH_BUCKET_PX = 16
 const MAX_WIDTH_BUCKETS = 4
-
-function widthBucketOf(width: number): number {
-  if (!Number.isFinite(width) || width <= 0) return 0
-  return Math.max(WIDTH_BUCKET_PX, Math.round(width / WIDTH_BUCKET_PX) * WIDTH_BUCKET_PX)
-}
-
-function findRenderedItem(column: HTMLElement, itemKey: string): HTMLElement | null {
-  if (
-    typeof column.querySelector === 'function' &&
-    typeof CSS !== 'undefined' &&
-    typeof CSS.escape === 'function'
-  ) {
-    return column.querySelector<HTMLElement>(`:scope > [data-message-id="${CSS.escape(itemKey)}"]`)
-  }
-  for (const child of column.children) {
-    if (child instanceof HTMLElement && child.dataset.messageId === itemKey) return child
-  }
-  return null
-}
 
 type PendingScrollAnchor =
   | { kind: 'bottom'; forGapBeforeId?: string | null }
@@ -313,6 +300,7 @@ const ThreadItem = memo(function ThreadItem({
     return (
       <MessageScrollerItem
         messageId={item.key}
+        data-virtualized-placeholder=""
         style={placeholderStyleFor(virtualizedHeight, heightMeasured)}
         className={spacingClass || undefined}
       />
@@ -1133,12 +1121,7 @@ export const Thread = memo(function Thread({
       }
     }
   }, [keyToIndex])
-  const [windowState, setWindowState] = useState<{
-    start: number
-    end: number
-    widthBucket: number
-    heights: ReadonlyMap<string, number>
-  } | null>(null)
+  const [windowState, setWindowState] = useReducer(threadWindowReducer, null)
   // An older page moves every index, and the window goes with its items: left where it was, it
   // would swap what the reader sees for placeholders.
   const [windowItems, setWindowItems] = useState(items)
@@ -1286,6 +1269,8 @@ export const Thread = memo(function Thread({
   const windowFrame = useRef(0)
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const idleHandle = useRef<number | null>(null)
+  const restingRef = useRef<RestingElements | null>(null)
+  const revealVisibleRef = useRef<RevealRecovery | null>(null)
 
   const captureScrollAnchor = useCallback(
     (
@@ -1418,14 +1403,7 @@ export const Thread = memo(function Thread({
       if (currentWindow !== null) {
         captureScrollAnchor(viewport.current, content.current)
         setWindowState((prev) =>
-          prev
-            ? {
-                start: prev.start,
-                end: prev.end,
-                widthBucket: nextBucket,
-                heights: nextHeights,
-              }
-            : null,
+          prev ? { ...prev, widthBucket: nextBucket, heights: nextHeights } : null,
         )
       }
     },
@@ -1489,11 +1467,14 @@ export const Thread = memo(function Thread({
   )
 
   const evictWindowIdle = useCallback(() => {
-    idleTimer.current = null
-    idleHandle.current = null
+    const resting = restingRef.current
+    if (!resting) {
+      idleTimer.current = null
+      idleHandle.current = null
+    }
     const renderedCount = items.length - shownFrom
     if (renderedCount <= windowConfig.windowThreshold) {
-      if (windowStateRef.current !== null) {
+      if (!resting && windowStateRef.current !== null) {
         captureScrollAnchor(viewport.current, content.current)
         pendingWindowRef.current = null
         setWindowState(null)
@@ -1501,13 +1482,16 @@ export const Thread = memo(function Thread({
       return
     }
     if (selected || returnPending || held || revealing.current !== null) return
-    const view = viewport.current
-    const column = content.current
-    if (!view || !column || view.clientHeight <= 0) return
-    if (isThreadWidthDragging() || isShellResizing(column)) return
+    if (resting && (!returnPositioned || gapOpenRef.current || !activeWidthBucket.current)) return
+    const view = resting?.view ?? viewport.current
+    const column = resting?.column ?? content.current
+    if (!view || !column || isThreadWidthDragging() || isShellResizing(column)) return
+    if (view.clientHeight <= 0) return
+    if (resting && widthBucketOf(column.clientWidth) !== activeWidthBucket.current) return
 
     const visible = findVisibleIndexRange(view, column, keyToIndex, shownFrom, items.length, {
       allowHitTest: true,
+      resting: Boolean(resting),
       heightAt,
     })
     if (!visible) return
@@ -1517,12 +1501,12 @@ export const Thread = memo(function Thread({
       visible,
       shownFrom,
       items.length,
-      windowConfig,
+      resting ? resting.config(windowConfig, visible, keyToIndex) : windowConfig,
     )
     if (!next) return
 
     if (next.start <= shownFrom && next.end >= items.length - 1 - windowConfig.pinTail) {
-      if (windowStateRef.current !== null) {
+      if (!resting && windowStateRef.current !== null) {
         captureScrollAnchor(view, column)
         pendingWindowRef.current = null
         startTransition(() => setWindowState(null))
@@ -1550,15 +1534,15 @@ export const Thread = memo(function Thread({
     const heights = measuredHeights.current
     const widthBucket = activeWidthBucket.current
     captureScrollAnchor(view, column)
-    pendingWindowRef.current = next
-    startTransition(() =>
-      setWindowState({ start: next.start, end: next.end, widthBucket, heights }),
-    )
+    pendingWindowRef.current = resting ? null : next
+    const nextWindow = { start: next.start, end: next.end, widthBucket, heights }
+    startTransition(() => setWindowState(resting ? resting.tag(nextWindow) : nextWindow))
   }, [
     items.length,
     shownFrom,
     selected,
     returnPending,
+    returnPositioned,
     held,
     keyToIndex,
     windowConfig,
@@ -1631,7 +1615,6 @@ export const Thread = memo(function Thread({
   }, [syncWidthBucket])
 
   const syncWindowActive = useCallback(() => {
-    windowFrame.current = 0
     const view = viewport.current
     const column = content.current
     if (!view || !column || view.clientHeight <= 0) return
@@ -1682,8 +1665,9 @@ export const Thread = memo(function Thread({
       }
     }
 
+    const reveal = revealVisibleRef.current
     const renderedCount = items.length - shownFrom
-    if (renderedCount <= windowConfig.windowThreshold) {
+    if (renderedCount <= windowConfig.windowThreshold || reveal === 'clear') {
       if (windowStateRef.current !== null) {
         captureScrollAnchor(view, column)
         pendingWindowRef.current = null
@@ -1713,10 +1697,12 @@ export const Thread = memo(function Thread({
       }
     }
     if (prev !== null) {
-      const visible = findVisibleIndexRange(view, column, keyToIndex, shownFrom, items.length, {
-        allowHitTest: true,
-        heightAt,
-      })
+      const visible =
+        reveal ??
+        findVisibleIndexRange(view, column, keyToIndex, shownFrom, items.length, {
+          allowHitTest: true,
+          heightAt,
+        })
       if (visible) {
         const tailCutoff = items.length - windowConfig.pinTail
         const hasUnpinnedVisible = visible.start < tailCutoff
@@ -1742,7 +1728,8 @@ export const Thread = memo(function Thread({
             const heights = measuredHeights.current
             const widthBucket = activeWidthBucket.current
             pendingWindowRef.current = null
-            setWindowState({ start: next.start, end: next.end, widthBucket, heights })
+            const restToken = reveal !== null ? prev.restToken : undefined
+            setWindowState({ start: next.start, end: next.end, widthBucket, heights, restToken })
           }
         } else {
           const pending = pendingWindowRef.current
@@ -1935,6 +1922,7 @@ export const Thread = memo(function Thread({
       if (!wantStart && !needsWindowSync) return
       if (windowFrame.current !== 0) return
       windowFrame.current = requestAnimationFrame(() => {
+        windowFrame.current = 0
         const shouldCheckStart = pendingCheckStart.current
         pendingCheckStart.current = false
         syncWindowActive()
@@ -2160,6 +2148,18 @@ export const Thread = memo(function Thread({
     scheduleScrollSync()
   }, [needsWindowSync, scheduleScrollSync, syncFollow])
 
+  useRestingIdle(
+    viewport,
+    content,
+    restingRef,
+    revealVisibleRef,
+    windowStateRef,
+    windowState,
+    keyToIndex,
+    setWindowState,
+    evictWindowIdle,
+    syncWindowActive,
+  )
   useEffect(() => {
     scheduleScrollSync()
   }, [scheduleScrollSync, items.length, shownFrom])

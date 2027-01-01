@@ -71,6 +71,35 @@ export const WEB_WINDOW_CONFIG: ThreadWindowConfig = {
   idleEvictMs: 300,
 }
 
+/**
+ * Tighter overscan for hidden kept sessions (`AtRest`), falling back to `config` when tightening
+ * would evict a user-interacted item that active windowing keeps mounted (either within active
+ * overscan or inside `current` via hysteresis), including items near a moving pinned-tail edge.
+ */
+export function restingWindowConfig(
+  config: ThreadWindowConfig,
+  visible?: IndexRange,
+  keyToIndex?: ReadonlyMap<string, number>,
+  touched?: ReadonlySet<string>,
+  current?: IndexRange | null,
+): ThreadWindowConfig {
+  const resting = { ...config, overscanItems: Math.min(config.overscanItems, 3), hysteresis: 2 }
+  if (!visible || !keyToIndex || !touched?.size) return resting
+  const activeLo = Math.min(
+    visible.start - config.overscanItems,
+    current ? current.start : Infinity,
+  )
+  const activeHi = Math.max(visible.end + config.overscanItems, current ? current.end : -Infinity)
+  const restLo = visible.start - resting.overscanItems
+  const restHi = visible.end + resting.overscanItems
+  for (const key of touched) {
+    const i = keyToIndex.get(key)
+    if (i === undefined) continue
+    if (i >= activeLo && i <= activeHi && (i < restLo || i > restHi)) return config
+  }
+  return resting
+}
+
 /** Selects the virtualization window config for the current runtime and split pane count. */
 export function windowConfigForPanes(paneCount: number, web: boolean): ThreadWindowConfig {
   if (web) return WEB_WINDOW_CONFIG
