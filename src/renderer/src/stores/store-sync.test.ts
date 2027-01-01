@@ -7140,6 +7140,90 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       resized()
       expect(toEnd).toBe(1)
       hold.dispose()
+
+      // Continuous scrolling (<100ms between ticks) past a line anchor retains scale compensation
+      // during the 100ms recapture interval (just like dev) and still recaptures on schedule.
+      const continuous = text('P', 'word '.repeat(400))
+      const caretMidSpy = vi.spyOn(document, 'caretRangeFromPoint')
+      hold = open([text('H2', 'Title'), continuous], 0)
+      caretMidSpy.mockClear()
+      // Scroll just past the captured line and zoom immediately before the 100ms recapture fires.
+      scrollTop = 100
+      hold.scrolled()
+      vi.advanceTimersByTime(30)
+      dataset.textSize = '30'
+      resized()
+      expect(scrollTop).toBe(200)
+      hold.dispose()
+
+      // Continuous scrolling across >100ms triggers scheduled recapture when the anchor goes off-screen,
+      // while scrolling while the anchor remains visible debounces mid-scroll reads to zero.
+      hold = open([text('H2', 'Title'), continuous], 400)
+      caretMidSpy.mockClear()
+      // Scrolling upward keeps the top line visible inside the 600px viewport -> 0 mid-scroll reads.
+      for (let i = 0; i < 6; i++) {
+        scrollTop -= 40
+        hold.scrolled()
+        vi.advanceTimersByTime(40)
+      }
+      expect(caretMidSpy).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(100)
+      expect(caretMidSpy).toHaveBeenCalled()
+
+      // Scrolling downward pushes the top line off-screen -> non-resetting 100ms recapture runs mid-scroll.
+      caretMidSpy.mockClear()
+      for (let i = 0; i < 10; i++) {
+        scrollTop += 60
+        hold.scrolled()
+        vi.advanceTimersByTime(30)
+      }
+      expect(caretMidSpy).toHaveBeenCalled()
+      const beforeZoomTop = scrollTop
+      dataset.textSize = '30'
+      resized()
+      expect(scrollTop).toBeGreaterThan(beforeZoomTop + 500)
+      hold.dispose()
+
+      // Scrolling up from an 'end' spot clears it immediately so a quick zoom does not snap to end.
+      const endBefore = toEnd
+      hold = open(sections(), 0, false)
+      scrollTop = heightOfAll() - 600
+      hold.scrolled()
+      vi.advanceTimersByTime(200)
+      scrollTop -= 300
+      hold.scrolled()
+      vi.advanceTimersByTime(30)
+      dataset.textSize = '18'
+      resized()
+      expect(toEnd).toBe(endBefore)
+      hold.dispose()
+
+      // A layout shift above the viewport while a debounced capture is pending keeps the visible spot.
+      const shiftAbove: Row = { tag: 'SPAN', text: null, height: 300 }
+      hold = open([shiftAbove, ...sections()], 0)
+      scrollTop = topOf(17) + 100
+      hold.scrolled()
+      vi.advanceTimersByTime(200)
+      scrollTop += 20
+      hold.scrolled()
+      vi.advanceTimersByTime(40)
+      shiftAbove.height -= 40
+      scrollTop -= 40
+      hold.scrolled()
+      dataset.textSize = '18'
+      resized()
+      expect(topOf(17)).toBe(-120)
+      hold.dispose()
+
+      // Disposing cancels any pending debounced capture timer.
+      const caretSpy = vi.spyOn(document, 'caretRangeFromPoint')
+      hold = open(sections(), 0)
+      scrollTop = 100
+      hold.scrolled()
+      caretSpy.mockClear()
+      hold.dispose()
+      vi.advanceTimersByTime(200)
+      expect(caretSpy).not.toHaveBeenCalled()
     })
 
     it('skips forced viewport geometry reads in itemAtTop and attachScaleHold when following the end (#14028)', async () => {

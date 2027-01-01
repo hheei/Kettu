@@ -597,6 +597,12 @@ export function attachScaleHold({
   /** Where the last placement left the thread, whose scroll event is not the reader's. */
   let placedTop: number | null = null
 
+  const clearReadTimer = (): void => {
+    if (readTimer !== null) {
+      clearTimeout(readTimer)
+      readTimer = null
+    }
+  }
   const read = (): void => {
     readTimer = null
     if (paused?.() || scaleNow() !== scale) return
@@ -609,8 +615,12 @@ export function attachScaleHold({
     const atEnd = distance !== null && distance <= STICK_TO_BOTTOM_THRESHOLD
     spot = atEnd ? 'end' : topSpot(viewport, content)
   }
-  const readSoon = (): void => {
+  const scheduleRead = (): void => {
     readTimer ??= setTimeout(read, SPOT_READ_MS)
+  }
+  const debounceRead = (): void => {
+    clearReadTimer()
+    readTimer = setTimeout(read, SPOT_READ_MS)
   }
   const release = (): void => {
     holdUntil = 0
@@ -631,15 +641,19 @@ export function attachScaleHold({
     const next = scaleNow()
     if (next !== scale) {
       scale = next
-      if (readTimer !== null) clearTimeout(readTimer)
-      readTimer = null
+      clearReadTimer()
       if (paused?.()) return
       if (following?.()) spot = 'end'
+      if (spot === null) {
+        release()
+        scheduleRead()
+        return
+      }
       holdUntil = now + DEFAULT_MAX_SETTLE_MS
     } else if (now >= holdUntil || now >= quietAt) {
       release()
-      // What grows below the end leaves it.
-      if (spot === 'end' && !following?.()) readSoon()
+      // What grows below the end leaves it; a spot dropped mid-scroll also recaptures once idle.
+      if ((spot === 'end' || spot === null) && !following?.()) scheduleRead()
       return
     }
     quietAt = now + DEFAULT_QUIET_MS
@@ -656,27 +670,31 @@ export function attachScaleHold({
   const scrolled = (): boolean => {
     if (scaleNow() !== scale) return true
     if (following?.()) {
+      clearReadTimer()
       spot = 'end'
       return false
     }
-    const top = viewport.scrollTop
-    if (placedTop !== null && Math.abs(top - placedTop) < 1) return false
-    if (spot && spot !== 'end') {
+    const top = placedTop !== null ? viewport.scrollTop : null
+    if (top !== null && Math.abs(top - placedTop!) < 1) return false
+    let visible = false
+    if (spot === 'end') {
+      spot = null
+    } else if (spot) {
       const box = spotBox(content, spot)
-      const now = box && {
-        top: box.top - viewport.getBoundingClientRect().top,
-        height: box.height,
-      }
+      const view = box ? viewport.getBoundingClientRect() : null
+      const now = box && view && { top: box.top - view.top, height: box.height }
       // Scroll anchoring makes up for text that changed above, which the reader does not see.
-      if (now && placedTop !== null && Math.abs(shiftToSpot(spot, now)) <= 1) {
+      if (now && top !== null && Math.abs(shiftToSpot(spot, now)) <= 1) {
         placedTop = top
         return false
       }
       spot = now && { ...spot, offset: now.top, height: now.height }
+      visible = Boolean(now && view && now.top + now.height > 0 && now.top < view.height)
     }
     placedTop = null
     release()
-    readSoon()
+    if (visible) debounceRead()
+    else scheduleRead()
     return false
   }
 
@@ -697,12 +715,12 @@ export function attachScaleHold({
   const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resized)
   observer?.observe(content)
   observer?.observe(viewport)
-  readSoon()
+  scheduleRead()
 
   return {
     scrolled,
     dispose() {
-      if (readTimer !== null) clearTimeout(readTimer)
+      clearReadTimer()
       observer?.disconnect()
       viewport.removeEventListener('wheel', onIntent)
       viewport.removeEventListener('touchmove', onIntent)
